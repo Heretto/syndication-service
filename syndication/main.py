@@ -215,7 +215,7 @@ app = create_hop_app(
     settings_factory=get_settings,
     title="Syndication Service",
     description="DITA → knowledge-base syndication built on hop-core.",
-    version="0.1.0",
+    version="1.1.0",
 )
 
 app.add_middleware(_FirstUserAdminMiddleware)
