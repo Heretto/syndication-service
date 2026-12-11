@@ -155,7 +155,7 @@ class SyncPipeline:
         # ── Stages 2–4: Fetch → Sanitise → Upload → Upsert (concurrent) ──────
         sem = asyncio.Semaphore(self._concurrency)
 
-        async def _process_one(uuid: str, href: str) -> dict | None:
+        async def _process_one(uuid: str, href: str) -> dict:
             async with sem:
                 # Stage 2: Fetch page
                 page = await self._adapter.get_page(href)
@@ -235,9 +235,20 @@ class SyncPipeline:
 
                 return {"result": result, "page": page, "warnings": article_warnings}
 
-        outcomes = await asyncio.gather(
-            *[_process_one(uuid, href) for uuid, href in changeset.changed]
-        )
+        tasks = [
+            asyncio.ensure_future(_process_one(uuid, href))
+            for uuid, href in changeset.changed
+        ]
+        try:
+            outcomes = await asyncio.gather(*tasks)
+        except BaseException:
+            # One article failed (or the run was cancelled, e.g. sync timeout).
+            # gather() does not cancel its siblings, so without this they would
+            # keep upserting/publishing after run() has already raised.
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
 
         # Collect results from concurrent tasks
         upsert_results: list[UpsertResult] = []
@@ -248,8 +259,6 @@ class SyncPipeline:
         processed_pages: dict[str, IRPage] = {}  # uuid → page (for sibling pass)
 
         for outcome in outcomes:
-            if outcome is None:
-                continue
             if outcome.get("skipped"):
                 storage_limit_skipped.append(outcome["title"])
                 continue
