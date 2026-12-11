@@ -578,3 +578,133 @@ class TestSiblingRelationshipPass:
         await pipeline.run(run_id="r1", since=None, force_full=True)
 
         mock_connector.sync_sibling_relationships.assert_not_awaited()
+
+
+# ── Concurrency ───────────────────────────────────────────────────────────────
+
+def _changeset(n: int) -> ChangeSet:
+    return ChangeSet(
+        changed=[(f"uuid-{i}", f"path/{i}") for i in range(n)],
+        removed_uuids=[],
+        high_water_mark="",
+    )
+
+
+class TestConcurrency:
+    async def test_in_flight_upserts_bounded_by_concurrency(self, mock_adapter, mock_connector):
+        import asyncio
+
+        mock_adapter.get_changed.return_value = _changeset(8)
+        in_flight = 0
+        peak = 0
+
+        async def upsert(ir, mapping):
+            nonlocal in_flight, peak
+            in_flight += 1
+            peak = max(peak, in_flight)
+            await asyncio.sleep(0.01)
+            in_flight -= 1
+            return UpsertResult(target_article_id=f"target-{ir.uuid}", created=True)
+
+        mock_connector.upsert_article = AsyncMock(side_effect=upsert)
+        pipeline = SyncPipeline(
+            adapter=mock_adapter, connector=mock_connector,
+            mapping={"field": "value"}, concurrency=3,
+        )
+        result = await pipeline.run(run_id="r1", since=None)
+
+        assert peak == 3
+        assert result.changed_count == 8
+
+    async def test_default_is_sequential(self, mock_adapter, mock_connector):
+        import asyncio
+
+        mock_adapter.get_changed.return_value = _changeset(4)
+        in_flight = 0
+        peak = 0
+
+        async def upsert(ir, mapping):
+            nonlocal in_flight, peak
+            in_flight += 1
+            peak = max(peak, in_flight)
+            await asyncio.sleep(0.01)
+            in_flight -= 1
+            return UpsertResult(target_article_id=f"target-{ir.uuid}", created=True)
+
+        mock_connector.upsert_article = AsyncMock(side_effect=upsert)
+        pipeline = SyncPipeline(
+            adapter=mock_adapter, connector=mock_connector, mapping={"field": "value"},
+        )
+        await pipeline.run(run_id="r1", since=None)
+        assert peak == 1
+
+    async def test_results_collected_when_tasks_finish_out_of_order(self, mock_adapter, mock_connector):
+        import asyncio
+
+        mock_adapter.get_changed.return_value = _changeset(4)
+
+        async def get_page(href):
+            n = int(href.split("/")[-1])
+            await asyncio.sleep(0.02 * (4 - n))  # earlier pages finish last
+            return _make_ir_page(uuid=f"uuid-{n}", href=href)
+
+        mock_adapter.get_page = AsyncMock(side_effect=get_page)
+        pipeline = SyncPipeline(
+            adapter=mock_adapter, connector=mock_connector,
+            mapping={"field": "value"}, concurrency=4,
+        )
+        await pipeline.run(run_id="r1", since=None)
+
+        link_map = mock_connector.deferred_link_fixup.await_args.args[1]
+        assert set(link_map) == {f"path/{i}" for i in range(4)}
+        assert all(link_map[f"path/{i}"] == f"target-uuid-{i}" for i in range(4))
+
+    async def test_failure_cancels_siblings_and_reraises(self, mock_adapter, mock_connector):
+        import asyncio
+
+        mock_adapter.get_changed.return_value = _changeset(3)
+        started: list[str] = []
+        finished: list[str] = []
+
+        async def upsert(ir, mapping):
+            started.append(ir.uuid)
+            if ir.uuid == "uuid-0":
+                raise RuntimeError("boom")
+            await asyncio.sleep(0.2)
+            finished.append(ir.uuid)  # must never be reached
+            return UpsertResult(target_article_id=f"target-{ir.uuid}", created=True)
+
+        mock_connector.upsert_article = AsyncMock(side_effect=upsert)
+        pipeline = SyncPipeline(
+            adapter=mock_adapter, connector=mock_connector,
+            mapping={"field": "value"}, concurrency=3,
+        )
+        with pytest.raises(RuntimeError, match="boom"):
+            await pipeline.run(run_id="r1", since=None)
+
+        await asyncio.sleep(0.3)  # would expose orphaned tasks
+        assert len(started) == 3
+        assert finished == []
+        mock_connector.publish_article.assert_not_awaited()
+
+    async def test_storage_limit_skip_under_concurrency(self, mock_adapter, mock_connector):
+        mock_adapter.get_changed.return_value = _changeset(3)
+
+        async def upsert(ir, mapping):
+            if ir.uuid == "uuid-1":
+                raise RuntimeError("STORAGE_LIMIT_EXCEEDED")
+            return UpsertResult(target_article_id=f"target-{ir.uuid}", created=True)
+
+        mock_connector.upsert_article = AsyncMock(side_effect=upsert)
+        progress: list[tuple[int, int]] = []
+        pipeline = SyncPipeline(
+            adapter=mock_adapter, connector=mock_connector,
+            mapping={"field": "value"}, concurrency=3,
+        )
+        result = await pipeline.run(
+            run_id="r1", since=None, progress_callback=lambda d, t: progress.append((d, t)),
+        )
+
+        assert mock_connector.publish_article.await_count == 2
+        assert progress[-1] == (3, 3)
+        assert any("limit" in w.lower() for w in result.warnings)

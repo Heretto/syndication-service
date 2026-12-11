@@ -10,6 +10,7 @@ methods (publish_article, archive_article, etc.) use the stored credentials.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import httpx
 import pytest
@@ -825,6 +826,17 @@ class TestOAuthTokenAcquisition:
 
         assert token_route.called
         assert result.target_article_id == "ka01NEW"
+
+
+class TestTokenConcurrency:
+    async def test_concurrent_cold_start_fetches_one_token(self):
+        conn = _oauth_conn()
+        with respx.mock() as mock:
+            token_route = _mock_token(mock)
+            tokens = await asyncio.gather(*[conn._ensure_token() for _ in range(10)])
+
+        assert token_route.call_count == 1
+        assert set(tokens) == {OAUTH_TOKEN}
 
 
 # ── sync_data_categories ──────────────────────────────────────────────────────

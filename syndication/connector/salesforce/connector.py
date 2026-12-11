@@ -121,6 +121,7 @@ class SalesforceConnector(ITargetConnector):
         self._kav_type = knowledge_type
         self._ext_field = external_id_field
         self._cached_token: str | None = None
+        self._token_lock = asyncio.Lock()
 
     # ── Internal helpers ──────────────────────────────────────────────────────
 
@@ -132,6 +133,14 @@ class SalesforceConnector(ITargetConnector):
             return self._static_token
         if self._cached_token:
             return self._cached_token
+        # Serialise the fetch so concurrent callers (pipeline concurrency > 1)
+        # share one token request instead of each issuing their own.
+        async with self._token_lock:
+            if self._cached_token:
+                return self._cached_token
+            return await self._fetch_token()
+
+    async def _fetch_token(self) -> str:
         async with httpx.AsyncClient() as client:
             resp = await client.post(
                 f"{self._instance_url}/services/oauth2/token",
@@ -178,7 +187,9 @@ class SalesforceConnector(ITargetConnector):
 
             if resp.status_code == 401 and not self._static_token:
                 # Cached OAuth token expired — clear and retry once
-                self._cached_token = None
+                # Only clear if no concurrent request has already refreshed it.
+                if self._cached_token == token:
+                    self._cached_token = None
                 token = await self._ensure_token()
                 headers["Authorization"] = f"Bearer {token}"
                 async with httpx.AsyncClient(timeout=_REQUEST_TIMEOUT) as client:
